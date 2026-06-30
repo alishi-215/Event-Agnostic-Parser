@@ -1,0 +1,1047 @@
+{
+  "name": "v4-event",
+  "nodes": [
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=You are an expert in scraped data analysis.\nGiven Location is:\n{{ $json.location }}\nFor each record:\nFirst, check if the event location matches the given location.\nIf the event is from the given location, return the JSON object in the format below.\nIf the event does not match → return only:\n\nnull\n\n\n(no JSON array, no quotes, no formatting).\n\nOutput Format (valid JSON only):\n\n[\n  {\n    \"title\": \"string\",\n    \"start_time\": \"YYYY-MM-DDTHH:mm:ssZ\",\n    \"end_time\": \"YYYY-MM-DDTHH:mm:ssZ\",\n    \"timezone\": \"UTC\",\n    \"venue_name\": \"string (venue/building name; infer if missing)\",\n    \"city\": \"string (must always be provided or inferred)\",\n    \"state\": \"string (must always be provided or inferred)\",\n    \"zip_code\": \"string (5-digit; infer or approximate if missing)\",\n    \"country\": \"string (must always be provided or inferred)\",\n    \"google_place_id\": \"string or null (attempt to resolve from venue/city/state/country; null only if impossible)\",\n    \"description\": \"string (~500–600 chars, expanded if too short)\",\n    \"source_url\": \"string (must always be captured from data)\",\n    \"image_url\": \"string or null\",\n    \"free\": \"true | false\",\n    \"ticket_url\": \"string or null\",\n    \"author\": {\n      \"display_name\": \"string\",\n      \"handle\": \"string (kebab-case, @username)\",\n      \"avatar_url\": \"string or null\"\n    },\n    \"emoji\": \"1 fitting emoji\",\n    \"tags\": {\n      \"primary\": [\"exactly 2 from: Music, Food, Art, Sports, Social, Family, Education, Work, Politics, Nightlife, Outdoors, Community, Tech, Festival, Markets\"],\n      \"secondary\": [\"up to 3 single-word keywords; no spaces\"]\n    },\n    \"source_type\": \"ics | schema.org | eventbrite | bandsintown | ticketmaster | html\",\n    \"confidence\": \"0–1\"\n  }\n]\n\n\nRules:\n\nExtract an event only if it matches the given location (city/state/zip).\n\nAlways include start_time and end_time in ISO 8601 UTC format.\n\nvenue must always include name, city, state, and ZIP (infer or approximate if missing, but never assume incorrect details).\n\ndescription must be ~500–600 characters; enrich if too short.\n\ntags.primary must include exactly 2 categories from the list.\n\ntags.secondary may include up to 3 single-word keywords.\n\nIf a record is outside the location, return null.\nInput:\n{{ $('formatting of data3').item.json.title }}\n\n{{ $('formatting of data3').item.json.start_time }}\n{{ $('formatting of data3').item.json.end_time }}\n{{ $('formatting of data3').item.json.timezone }}\n{{ $('formatting of data3').item.json.city }}\n{{ $('formatting of data3').item.json.state }}\n{{ $('formatting of data3').item.json.zip_code }}\n{{ $('formatting of data3').item.json.country }}\n{{ $('formatting of data3').item.json.google_place_id }}\n{{ $('formatting of data3').item.json.description }}\n{{ $('formatting of data3').item.json.source_url }}\n{{ $('formatting of data3').item.json.image_url }}\n{{ $('formatting of data3').item.json.free }}\n{{ $('formatting of data3').item.json.ticket_url }}\n{{ $('formatting of data3').item.json.author_display_name }}\n{{ $('formatting of data3').item.json.author_handle }}\n{{ $('formatting of data3').item.json.author_avatar_url }}\n\n{{ $('formatting of data3').item.json.emoji }}\n{{ $('formatting of data3').item.json.tags_primary }}\n{{ $('formatting of data3').item.json.tags_secondary }}\n{{ $('formatting of data3').item.json.source_type }}\n{{ $('formatting of data3').item.json.confidence }}\n",
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        1920,
+        1200
+      ],
+      "id": "891924e1-e2ca-4c49-86f5-427a6fbc9d5a",
+      "name": "events parsing",
+      "alwaysOutputData": false,
+      "retryOnFail": false,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const formattedEvents = [];\nconst seen = new Set();\n\nitems.forEach(item => {\n    let events;\n    try {\n        const text = item.json.text || '';\n        const cleaned = text.replace(/```json|```/g, '').trim();\n        events = JSON.parse(cleaned);\n    } catch (e) {\n        return;\n    }\n\n    events.forEach(event => {\n        // Deduplicate\n        const uniqueKey = ((event.title || '') + '_' + (event.start_time || '')).trim().toLowerCase();\n        if (seen.has(uniqueKey)) return;\n        seen.add(uniqueKey);\n\n        // Infer end_time if missing\n        let endTime = event.end_time;\n        if (!endTime && event.start_time) {\n            const start = new Date(event.start_time);\n            const end = new Date(start.getTime() + 2*60*60*1000); // +2 hours default\n            endTime = end.toISOString();\n        }\n\n        // Venue extraction with city, state, zip, country\n        let venueName = event.venue || event.venue_name || null;\n        let city = event.city || 'Unknown City';\n        let state = event.state || 'Unknown State';\n        let zip = event.zip || event.zip_code || '00000';\n        let country = event.country || 'Unknown Country';\n        let googlePlaceId = event.google_place_id || null;\n\n        const venueText = event.venue || event.description || '';\n        const match = venueText.match(/(.+?),\\s*([A-Za-z ]+),\\s*([A-Z]{2})\\s*(\\d{5})?/);\n        if (match) {\n            venueName = match[1].trim();\n            city = match[2].trim();\n            state = match[3].trim();\n            zip = match[4] ? match[4].trim() : '00000';\n        }\n\n        // Description ~500-600 chars\n        let description = event.description || 'No description available';\n        if (description.length < 500) {\n            description = description.padEnd(500, '.'); // pad if too short\n        } else if (description.length > 600) {\n            description = description.slice(0, 600); // truncate if too long\n        }\n\n        // Free/paid inference\n        let free = event.free ?? false;\n        if (!free && description.toLowerCase().includes('free')) free = true;\n\n        // Author structured\n        const author = event.author || {};\n        const authorDisplay = author.display_name || 'Unknown Author';\n        const authorHandle = author.handle || '@unknown-source';\n        const authorAvatar = author.avatar_url || null;\n\n        // Tags\n        const primaryTags = event.tags?.primary?.join(', ') || 'Unknown';\n        const secondaryTags = event.tags?.secondary?.join(', ') || '';\n\n        formattedEvents.push({\n            json: {\n                title: event.title || 'Untitled Event',\n                start_time: event.start_time || new Date().toISOString(),\n                end_time: endTime,\n                timezone: 'UTC',\n                venue_name: venueName,\n                city: city,\n                state: state,\n                zip_code: zip,             // updated field\n                country: country,          // new field\n                google_place_id: googlePlaceId, // new field\n                description: description,\n                source_url: event.source_url || null,\n                image_url: event.image_url || null,\n                free: free,\n                ticket_url: event.ticket_url || null,\n                author_display_name: authorDisplay,\n                author_handle: authorHandle,\n                author_avatar_url: authorAvatar,\n                emoji: event.emoji || '🎫',\n                tags_primary: primaryTags,\n                tags_secondary: secondaryTags,\n                source_type: event.source_type || 'html',\n                confidence: event.confidence || 0.5\n            }\n        });\n    });\n});\n\nreturn formattedEvents;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2384,
+        1632
+      ],
+      "id": "e4cce0f5-f8ca-4836-9f82-433fd035455f",
+      "name": "formatting of data"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1024,
+        1472
+      ],
+      "id": "ef2d91ce-60c0-4a75-a7a1-cc9e4f237e53",
+      "name": "Wait",
+      "webhookId": "6f702748-8f28-4a26-8895-33b86ec66de1"
+    },
+    {
+      "parameters": {
+        "html": "={{ $json.data }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.markdown",
+      "typeVersion": 1,
+      "position": [
+        816,
+        1472
+      ],
+      "id": "b9e55c2a-0797-4166-9c73-83d53f9294f8",
+      "name": "Markdown2"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.source_url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "{\n  \"User-Agent\": \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36\",\n  \"Accept-Language\": \"en-US,en;q=0.9\",\n  \"Accept\": \"text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,/;q=0.8\",\n  \"Connection\": \"keep-alive\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        576,
+        1488
+      ],
+      "id": "0a11b15e-b574-4b27-b6b4-1781451508f0",
+      "name": "url extractor per event1",
+      "retryOnFail": false,
+      "maxTries": 5,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        320,
+        1472
+      ],
+      "id": "917e26a6-93b7-4d07-be39-4c0aebdbdd94",
+      "name": "Loop Over Items1"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=You are an expert event data extraction assistant. Your task is to scrape and extract all events from the source URL, even from messy, inconsistent, or partial HTML or raw text.\nRules for URLs:\n- Always take only `.org` source_url. Skip if the link is not from a `.org` domain (e.g., `.com`, `.gov`, `.net`, etc.).\n- If any field (`source_url`, `image_url`, `ticket_url`) contains the word \"example\" (like `example.com`), skip/remove that event entirely.\n- `source_url` must always be included (and must point to a real event detail page, not just an overview or calendar listing).\nSource Url: from where extracting data \n{{ $('Wait5').item.json.source_url }}\nOutput Format (JSON only):\nOutput Format (valid JSON only):\n\n[\n  {\n    \"title\": \"string\",\n    \"start_time\": \"YYYY-MM-DDTHH:mm:ssZ\",\n    \"end_time\": \"YYYY-MM-DDTHH:mm:ssZ\",\n    \"timezone\": \"UTC\",\n    \"venue_name\": \"string (venue/building name; infer if missing)\",\n    \"city\": \"string (must always be provided or inferred)\",\n    \"state\": \"string (must always be provided or inferred)\",\n    \"zip_code\": \"string (5-digit; infer or approximate if missing)\",\n    \"country\": \"string (must always be provided or inferred)\",\n    \"google_place_id\": \"string or null (attempt to resolve from venue/city/state/country; null only if impossible)\",\n    \"description\": \"string (~500–600 chars, expanded if too short)\",\n    \"source_url\": \"string (must always be captured from data)\",\n    \"image_url\": \"string or null\",\n    \"free\": \"true | false\",\n    \"ticket_url\": \"string or null\",\n    \"author\": {\n      \"display_name\": \"string\",\n      \"handle\": \"string (kebab-case, @username)\",\n      \"avatar_url\": \"string or null\"\n    },\n    \"emoji\": \"1 fitting emoji\",\n    \"tags\": {\n      \"primary\": [\"exactly 2 from: Music, Food, Art, Sports, Social, Family, Education, Work, Politics, Nightlife, Outdoors, Community, Tech, Festival, Markets\"],\n      \"secondary\": [\"up to 3 single-word keywords; no spaces\"]\n    },\n    \"source_type\": \"ics | schema.org | eventbrite | bandsintown | ticketmaster | html\",\n    \"confidence\": \"0–1\"\n  }\n]\nRules:\n\nExtract every event, no duplicates.\nNever leave any field blank — use null only if absolutely impossible.\nAlways provide start_time and end_time; infer if only one is available.\nEnsure venue includes city + ZIP; infer intelligently from text or nearby context.\nExpand description to ~500–600 characters for completeness.\nfree defaults to false unless clearly specified.\nUse source domain/website for author (handle in kebab-case,author_handle always start with @).\nEvery url must start with http://(wether it is ticket-url or image url)\nSelect exactly 2 primary tags and up to 3 secondary tags.\nAlways return ISO 8601 UTC dates.\nOutput must be valid JSON only — no extra commentary.\nMake sure google_place_id will always be extracted on the base of venue.\nIf something is missing, infer instead of skipping.\nDefault values must always be provided when possible.\nInput:\n\n{{ $json.data }}\n",
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        1216,
+        1472
+      ],
+      "id": "61228b84-8968-48f4-bf25-b7c74d9cf91c",
+      "name": "events parsing3",
+      "alwaysOutputData": false,
+      "retryOnFail": false,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const formattedEvents = [];\nconst seen = new Set();\n\nitems.forEach(item => {\n    let eventsArray = [];\n\n    try {\n        const text = item.json.text || '';\n        const cleaned = text.replace(/```json|```/g, '').trim();\n        const parsed = JSON.parse(cleaned);\n\n        // Handle both array and object-with-events\n        if (Array.isArray(parsed)) {\n            eventsArray = parsed;\n        } else if (parsed.events && Array.isArray(parsed.events)) {\n            eventsArray = parsed.events;\n        }\n    } catch (e) {\n        console.error('JSON parse error:', e);\n        return; // skip this item if parsing fails\n    }\n\n    eventsArray.forEach(event => {\n        // Deduplicate by title + start_time\n        const uniqueKey = ((event.title || '') + '_' + (event.start_time || '')).trim().toLowerCase();\n        if (seen.has(uniqueKey)) return;\n        seen.add(uniqueKey);\n\n        // Infer end_time if missing\n        let endTime = event.end_time;\n        if (!endTime && event.start_time) {\n            const start = new Date(event.start_time);\n            const end = new Date(start.getTime() + 2*60*60*1000); // default +2 hours\n            endTime = end.toISOString();\n        }\n\n        // Venue info\n        let venueName = event.venue || event.venue_name || null;\n        let city = event.city || 'Unknown City';\n        let state = event.state || 'Unknown State';\n        let zip = event.zip || event.zip_code || '00000';\n        let country = event.country || 'Unknown Country';\n        let googlePlaceId = event.google_place_id || null;\n\n        // Try extracting from description if venue text is structured\n        const venueText = event.venue || event.description || '';\n        const match = venueText.match(/(.+?),\\s*([A-Za-z ]+),\\s*([A-Z]{2})\\s*(\\d{5})?/);\n        if (match) {\n            venueName = match[1].trim();\n            city = match[2].trim();\n            state = match[3].trim();\n            zip = match[4] ? match[4].trim() : zip;\n        }\n\n        // Description ~500-600 chars\n        let description = event.description || 'No description available';\n        if (description.length < 500) description = description.padEnd(500, '.');\n        else if (description.length > 600) description = description.slice(0, 600);\n\n        // Free/paid inference\n        let free = event.free ?? false;\n        if (!free && description.toLowerCase().includes('free')) free = true;\n\n        // Author\n        const author = event.author || {};\n        const authorDisplay = author.display_name || 'Unknown Author';\n        const authorHandle = author.handle || '@unknown-source';\n        const authorAvatar = author.avatar_url || null;\n\n        // Tags\n        const primaryTags = event.tags?.primary?.join(', ') || 'Unknown';\n        const secondaryTags = event.tags?.secondary?.join(', ') || '';\n\n        formattedEvents.push({\n            json: {\n                title: event.title || 'Untitled Event',\n                start_time: event.start_time || new Date().toISOString(),\n                end_time: endTime,\n                timezone: 'UTC',\n                venue_name: venueName,\n                city: city,\n                state: state,\n                zip_code: zip,\n                country: country,\n                google_place_id: googlePlaceId,\n                description: description,\n                source_url: event.source_url || null,\n                image_url: event.image_url || null,\n                free: free,\n                ticket_url: event.ticket_url || null,\n                author_display_name: authorDisplay,\n                author_handle: authorHandle,\n                author_avatar_url: authorAvatar,\n                emoji: event.emoji || '🎫',\n                tags_primary: primaryTags,\n                tags_secondary: secondaryTags,\n                source_type: event.source_type || 'html',\n                confidence: event.confidence || 0.5\n            }\n        });\n    });\n});\n\nreturn formattedEvents;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1648,
+        1456
+      ],
+      "id": "362f8eb8-dc92-4522-8ae4-e5106260529f",
+      "name": "formatting of data3"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ef9ce973-5d65-4af0-b39c-1a74cd82fd8f",
+              "leftValue": "={{ $json.text }}",
+              "rightValue": "null",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2096,
+        1648
+      ],
+      "id": "7793f71c-e62e-459a-b9a1-4c096ea57bf6",
+      "name": "If1"
+    },
+    {
+      "parameters": {
+        "operation": "search",
+        "base": {
+          "__rl": true,
+          "value": "app0EI16NPhfiP4IL",
+          "mode": "list",
+          "cachedResultName": "event_data_v3 ",
+          "cachedResultUrl": "https://airtable.com/app0EI16NPhfiP4IL"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tblcw8BtfwDqFjcQ2",
+          "mode": "list",
+          "cachedResultName": "input_table",
+          "cachedResultUrl": "https://airtable.com/app0EI16NPhfiP4IL/tblcw8BtfwDqFjcQ2"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        1616,
+        1200
+      ],
+      "id": "0ef25a5f-04ad-4fc6-aeb7-0b7fc42a5481",
+      "name": "Search records1",
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Xt2bomS1JFy6ZCCl",
+          "name": "Airtable account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "base": {
+          "__rl": true,
+          "value": "app0EI16NPhfiP4IL",
+          "mode": "list",
+          "cachedResultName": "event_data_v3 ",
+          "cachedResultUrl": "https://airtable.com/app0EI16NPhfiP4IL"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tbl5U5UOJwGukxUWF",
+          "mode": "list",
+          "cachedResultName": "event_table",
+          "cachedResultUrl": "https://airtable.com/appb7PpL1RUlaQTim/tbl5U5UOJwGukxUWF"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "title": "={{ $json.title }}",
+            "start_time": "={{ $json.start_time }}",
+            "end_time": "={{ $json.end_time }}",
+            "timezone": "={{ $json.timezone }}",
+            "description": "={{ $json.description }}",
+            "source_url": "={{ $json.source_url }}",
+            "image_url": "={{ $json.image_url }}",
+            "ticket_url": "={{ $json.ticket_url }}",
+            "emoji": "={{ $json.emoji }}",
+            "tags_primary": "={{ $json.tags_primary }}",
+            "tags_secondary": "={{ $json.tags_secondary }}",
+            "source_type": "={{ $json.source_type }}",
+            "confidence": "={{ $json.confidence }}",
+            "free": "={{ $json.free }}",
+            "author_handle": "={{ $json.author_handle }}",
+            "author_display_name": "={{ $json.author_display_name }}",
+            "venue_name": "={{ $json.venue_name }}",
+            "city": "={{ $json.city }}",
+            "state": "={{ $json.state }}",
+            "zip": "={{ $json.zip_code }}",
+            "country": "={{ $json.country }}",
+            "google_place_id": "={{ $json.google_place_id }}"
+          },
+          "matchingColumns": [
+            "source_url",
+            "title"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            },
+            {
+              "id": "title",
+              "displayName": "title",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "start_time",
+              "displayName": "start_time",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "end_time",
+              "displayName": "end_time",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "timezone",
+              "displayName": "timezone",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "description",
+              "displayName": "description",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source_url",
+              "displayName": "source_url",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "image_url",
+              "displayName": "image_url",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "free",
+              "displayName": "free",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "ticket_url",
+              "displayName": "ticket_url",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "emoji",
+              "displayName": "emoji",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "tags_primary",
+              "displayName": "tags_primary",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "tags_secondary",
+              "displayName": "tags_secondary",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source_type",
+              "displayName": "source_type",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "confidence",
+              "displayName": "confidence",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "author_handle",
+              "displayName": "author_handle",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "author_display_name",
+              "displayName": "author_display_name",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "venue_name",
+              "displayName": "venue_name",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "city",
+              "displayName": "city",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "zip",
+              "displayName": "zip",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "country",
+              "displayName": "country",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "google_place_id",
+              "displayName": "google_place_id",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "typecast": true
+        }
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        2576,
+        1632
+      ],
+      "id": "40831aab-6449-497a-9f24-ad270227d406",
+      "name": "Create or update a record4",
+      "executeOnce": false,
+      "alwaysOutputData": false,
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Xt2bomS1JFy6ZCCl",
+          "name": "Airtable account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "authentication": "airtableTokenApi",
+        "baseId": {
+          "__rl": true,
+          "value": "app0EI16NPhfiP4IL",
+          "mode": "id"
+        },
+        "tableId": {
+          "__rl": true,
+          "value": "tblcw8BtfwDqFjcQ2",
+          "mode": "id"
+        },
+        "triggerField": "createdTime",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.airtableTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1120,
+        1472
+      ],
+      "id": "e3c5c926-c226-4279-92b7-ee1ec90282c2",
+      "name": "Airtable Trigger",
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Xt2bomS1JFy6ZCCl",
+          "name": "Airtable account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "base": {
+          "__rl": true,
+          "value": "app0EI16NPhfiP4IL",
+          "mode": "list",
+          "cachedResultName": "event_data_v3 ",
+          "cachedResultUrl": "https://airtable.com/app0EI16NPhfiP4IL"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tblcw8BtfwDqFjcQ2",
+          "mode": "list",
+          "cachedResultName": "input_table",
+          "cachedResultUrl": "https://airtable.com/app0EI16NPhfiP4IL/tblcw8BtfwDqFjcQ2"
+        },
+        "id": "={{ $json.id }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        -944,
+        1472
+      ],
+      "id": "0218a917-9ecd-426c-a497-c66ad8b9955d",
+      "name": "Get_input_data",
+      "alwaysOutputData": true,
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Xt2bomS1JFy6ZCCl",
+          "name": "Airtable account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine organic_results from multiple SerpApi responses\nconst combinedResults = [];\n\n// Loop through all incoming items (each is one SerpApi response)\nfor (const input of $input.all()) {\n  const organicResults = input.json.organic_results || [];\n  combinedResults.push(...organicResults);\n}\n\n// Filter + transform results\nconst finalResults = combinedResults\n  .filter(item => {\n    const url = (item.link || \"\").toLowerCase();\n\n    // Skip if no URL\n    if (!url) return false;\n\n    // Exclude unwanted domains\n    if (url.includes(\"embassy\") || url.includes(\"state.gov\")) return false;\n\n    return true;\n  })\n  .map(item => {\n    const url = (item.link || \"\").toLowerCase();\n    let tier = 3;\n\n    // Tier logic\n    if (url.includes(\".gov\") || url.includes(\".ca.us\") || url.includes(\".org\")) {\n      tier = 1;\n    } else if (\n      url.includes(\"museum\") ||\n      url.includes(\"university\") ||\n      url.includes(\"theater\") ||\n      url.includes(\"arts\") ||\n      url.includes(\"venue\")\n    ) {\n      tier = 2;\n    }\n\n    return {\n      json: {\n        title: item.title || \"\",\n        source_url: item.link || \"\",   // stays as is\n        snippet: item.snippet || \"\",\n        location: item.source || \"\",   // changed from `source` → `location`\n        tier: tier,\n      }\n    };\n  });\n\nreturn finalResults;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -288,
+        1472
+      ],
+      "id": "ca43120b-6ab4-4d87-903d-e46344a5d5bc",
+      "name": "Code3"
+    },
+    {
+      "parameters": {
+        "q": "=Local events in {{ $('Get_input_data').item.json.location }} site:.org inurl:event",
+        "additionalFields": {
+          "uule": "={{ $json.uule }}",
+          "as_qdr": "m",
+          "start": "={{ $json.start }}"
+        },
+        "requestOptions": {}
+      },
+      "type": "n8n-nodes-serpapi.serpApi",
+      "typeVersion": 1,
+      "position": [
+        -528,
+        1472
+      ],
+      "id": "0329b8a2-81c4-4202-8742-8e1bff3e05b6",
+      "name": "Google search",
+      "credentials": {
+        "serpApi": {
+          "id": "kB3Csp9nQCDaiJHe",
+          "name": "SerpApi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "base": {
+          "__rl": true,
+          "value": "app0EI16NPhfiP4IL",
+          "mode": "list",
+          "cachedResultName": "event_data_v3 ",
+          "cachedResultUrl": "https://airtable.com/app0EI16NPhfiP4IL"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tblLPXg0Nb6lKa3Vi",
+          "mode": "list",
+          "cachedResultName": "source-url",
+          "cachedResultUrl": "https://airtable.com/app0EI16NPhfiP4IL/tblLPXg0Nb6lKa3Vi"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "source_url": "={{ $json.source_url }}",
+            "location": "={{ $json.location }}"
+          },
+          "matchingColumns": [
+            "source_url"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            },
+            {
+              "id": "source_url",
+              "displayName": "source_url",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "location",
+              "displayName": "location",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.1,
+      "position": [
+        -304,
+        1280
+      ],
+      "id": "2915a843-a8af-4879-94bc-ff42422e494b",
+      "name": "Create or update a record5",
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Xt2bomS1JFy6ZCCl",
+          "name": "Airtable account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Helper: Encode location into Google UULE\nfunction encodeUULE(location) {\n  const prefix = \"w+CAIQICI\"; \n  const base64Location = Buffer.from(location, \"utf8\").toString(\"base64\");\n  return prefix + base64Location.replace(/=+$/, \"\"); // strip \"=\" padding\n}\n\nconst items = [];\n\n// Take location dynamically from input (first item)\nconst input = $input.first();\nconst location = input.json.location;\n\nif (!location) {\n  throw new Error(\"Missing 'location' in input data\");\n}\n\nconst uule = encodeUULE(location);\n\n// Generate SerpApi request items with pagination + uule\nfor (let i = 0; i < 50; i += 10) {\n  items.push({\n    json: {\n      start: i,          // pagination offset\n      location,          // raw location\n      uule               // encoded location for SerpApi\n    }\n  });\n}\n\nreturn items;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -736,
+        1472
+      ],
+      "id": "d39c5e2e-3d0d-497c-b02c-6ac88f64f92a",
+      "name": "Code4"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        64,
+        1472
+      ],
+      "id": "f751a2ba-85d1-4f7b-a3e8-4bfbf3a8079a",
+      "name": "Wait5",
+      "webhookId": "5a28f826-90ab-4cf7-b231-a13ba9b5b052"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-5-nano",
+          "mode": "list",
+          "cachedResultName": "gpt-5-nano"
+        },
+        "options": {
+          "timeout": 6000000
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        1232,
+        1616
+      ],
+      "id": "fcbdeee0-f067-495b-a74c-2ebebff1bda0",
+      "name": "OpenAI Chat Model",
+      "credentials": {
+        "openAiApi": {
+          "id": "OtaTsC757sRzFKsg",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-5-nano",
+          "mode": "list",
+          "cachedResultName": "gpt-5-nano"
+        },
+        "options": {
+          "timeout": 6000000
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        1856,
+        1408
+      ],
+      "id": "10f87d25-baad-40dc-bb3b-bd770ff4603b",
+      "name": "OpenAI Chat Model1",
+      "credentials": {
+        "openAiApi": {
+          "id": "OtaTsC757sRzFKsg",
+          "name": "OpenAi account"
+        }
+      }
+    }
+  ],
+  "pinData": {
+    "Airtable Trigger": [
+      {
+        "json": {
+          "isArtificialRecoveredEventItem": true
+        }
+      }
+    ]
+  },
+  "connections": {
+    "events parsing": {
+      "main": [
+        [
+          {
+            "node": "If1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "formatting of data": {
+      "main": [
+        [
+          {
+            "node": "Create or update a record4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait": {
+      "main": [
+        [
+          {
+            "node": "events parsing3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Markdown2": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "url extractor per event1": {
+      "main": [
+        [
+          {
+            "node": "Markdown2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Loop Over Items1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Items1": {
+      "main": [
+        [],
+        [
+          {
+            "node": "url extractor per event1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "events parsing3": {
+      "main": [
+        [
+          {
+            "node": "formatting of data3",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Loop Over Items1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "formatting of data3": {
+      "main": [
+        [
+          {
+            "node": "Search records1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If1": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "formatting of data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search records1": {
+      "main": [
+        [
+          {
+            "node": "events parsing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create or update a record4": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Airtable Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get_input_data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get_input_data": {
+      "main": [
+        [
+          {
+            "node": "Code4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code3": {
+      "main": [
+        [
+          {
+            "node": "Wait5",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Create or update a record5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google search": {
+      "main": [
+        [
+          {
+            "node": "Code3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code4": {
+      "main": [
+        [
+          {
+            "node": "Google search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait5": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "events parsing3",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model1": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "events parsing",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "4c23a97e-9bd9-4c15-83e8-ed40b44f3e8c",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "4e24d07f8a66b2c0d8f1fa9fc4bbb3106d7faea64b2b43e4d14d1019a0162057"
+  },
+  "id": "lXRsdiZn92ZASlx6",
+  "tags": []
+}
